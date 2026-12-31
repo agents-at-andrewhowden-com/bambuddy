@@ -3342,6 +3342,8 @@ export default {
     externalCamerasDescription: 'Configurer des caméras externes pour remplacer la caméra intégrée. Supporte les flux MJPEG, RTSP, snapshots HTTP et caméras USB (V4L2). Lorsqu\'activée, la caméra externe est utilisée pour la vue en direct et les photos de fin.',
     cameraPlaceholderUsb: 'Chemin du périphérique (/dev/video0)',
     usbCameraDevice: 'Périphérique USB',
+    usbCameraResolution: 'Résolution',
+    usbCameraAuto: 'Automatique',
     usbCameraSelect: 'Choisir un périphérique',
     usbCameraSearching: 'Recherche des périphériques…',
     usbCameraNotFound: '{{device}} (introuvable)',

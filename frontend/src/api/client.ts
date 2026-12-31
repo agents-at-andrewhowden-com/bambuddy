@@ -756,6 +756,7 @@ export interface UsbCamera {
   capabilities: string[];
   driver?: string;
   formats?: string[];
+  mjpeg_sizes?: string[];
 }
 
 /** A queue job heating the printer before its upload (#3839). Times are ISO UTC. */

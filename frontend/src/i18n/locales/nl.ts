@@ -3410,6 +3410,8 @@ export default {
     externalCamerasDescription: 'Configureer externe camera\'s ter vervanging van de ingebouwde printercamera. Ondersteunt MJPEG-streams, RTSP, HTTP-momentopnamen en USB-camera\'s (V4L2). Wanneer ingeschakeld wordt de externe camera gebruikt voor liveweergave en eindfoto\'s.',
     cameraPlaceholderUsb: 'Apparaatpad (/dev/video0)',
     usbCameraDevice: 'USB-apparaat',
+    usbCameraResolution: 'Resolutie',
+    usbCameraAuto: 'Automatisch',
     usbCameraSelect: 'Kies een apparaat',
     usbCameraSearching: 'Apparaten zoeken…',
     usbCameraNotFound: '{{device}} (niet gevonden)',
