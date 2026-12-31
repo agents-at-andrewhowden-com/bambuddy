@@ -67,6 +67,24 @@ beforeEach(() => {
 });
 
 describe('direct label printing in the labels dialog (#3612)', () => {
+  it('previews and prints the configured IPP label without sending the queue URI or Brother tape', async () => {
+    vi.mocked(api.getSettings).mockResolvedValue({
+      ...CONFIGURED, label_printer_type: 'ipp', label_printer_ipp_size: '50x30', label_printer_ipp_uri: 'ipp://cups/q',
+    } as never);
+    acceptJob(1);
+    openModal();
+    const button = await screen.findByTestId('label-direct-print-button');
+    pickTemplate('roll');
+    expect(button).toBeDisabled();
+    pickTemplate('ipp');
+    const stock = { template: 'ipp', ipp_size: '50x30', monochrome: true };
+    await waitFor(() => expect(api.previewSpoolLabel).toHaveBeenCalledWith(expect.objectContaining(stock), expect.anything()));
+    fireEvent.click(button);
+    await waitFor(() => expect(api.printLabelsToPrinter).toHaveBeenCalledWith('inventory', {
+      ...stock, fields: expect.any(Array), spool_ids: [1],
+    }));
+  });
+
   it('has no Print button without a configured label printer', async () => {
     vi.mocked(api.getSettings).mockResolvedValue({ label_printer_type: '', label_printer_host: '' } as never);
     openModal();
@@ -377,6 +395,18 @@ describe('direct printing of a project label (#3612)', () => {
   });
   afterEach(() => setAuthToken(null));
 
+  it('prints project labels at the IPP size supplied in UI flags', async () => {
+    vi.mocked(api.getSettings).mockResolvedValue({ label_printer_configured: true, label_printer_ipp_size: '40x30' } as never);
+    acceptJob(1);
+    openProject();
+    const button = await screen.findByTestId('label-direct-print-button');
+    pickTemplate('ipp');
+    fireEvent.click(button);
+    await waitFor(() => expect(api.printLabelsToPrinter).toHaveBeenCalledWith('projects', expect.objectContaining({
+      template: 'ipp', ipp_size: '40x30', monochrome: true,
+    })));
+  });
+
   it('offers the roll format and previews it in black and white on the printer tape', async () => {
     openProject();
     await screen.findByTestId('label-direct-print-button');
@@ -580,5 +610,40 @@ describe('direct label printing needs inventory:update (#3612)', () => {
     pickTemplate('roll');
     fireEvent.click(await screen.findByTestId('label-direct-print-button'));
     await waitFor(() => expect(api.printLabelsToPrinter).toHaveBeenCalledTimes(1));
+  });
+
+  // The server previews a direct print at the label printer's resolution, and a
+  // download at its own (#4056): only a user offered the print gets the former.
+  it('previews a roll as the print with inventory:update', async () => {
+    signIn('operator', ['inventory:read', 'inventory:update']);
+    openModal();
+    await settingsLoaded();
+    pickTemplate('roll');
+    await waitFor(() =>
+      expect(api.previewSpoolLabel).toHaveBeenLastCalledWith(
+        expect.objectContaining({ template: 'roll', print: true }),
+        expect.anything(),
+      ),
+    );
+    // Another tape is only a download.
+    fireEvent.change(screen.getByTestId('label-roll-tape'), { target: { value: '62' } });
+    await waitFor(() =>
+      expect(vi.mocked(api.previewSpoolLabel).mock.lastCall![0]).toMatchObject({ roll: expect.objectContaining({ tape: '62' }) }),
+    );
+    expect(vi.mocked(api.previewSpoolLabel).mock.lastCall![0]).not.toHaveProperty('print');
+  });
+
+  it('previews a roll as the download with inventory:read only', async () => {
+    signIn('viewer', ['inventory:read']);
+    openModal();
+    await settingsLoaded();
+    pickTemplate('roll');
+    await waitFor(() =>
+      expect(api.previewSpoolLabel).toHaveBeenLastCalledWith(
+        expect.objectContaining({ template: 'roll' }),
+        expect.anything(),
+      ),
+    );
+    expect(vi.mocked(api.previewSpoolLabel).mock.lastCall![0]).not.toHaveProperty('print');
   });
 });

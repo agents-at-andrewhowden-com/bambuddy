@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import gc
 import inspect
+import io
 import secrets
 import threading
 import time
@@ -13,7 +14,7 @@ from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient
-from PIL import Image
+from PIL import Image, ImageChops
 from sqlalchemy import update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -26,6 +27,12 @@ from backend.app.services.label_printers.base import (
     PrinterStatus,
     PrinterUnreachable,
     WrongMedia,
+)
+from backend.app.services.label_renderer import (
+    LABEL_DPI,
+    iter_pdf_images,
+    render_label_preview_pdf,
+    render_labels,
 )
 
 _PW = "Aa1!" + secrets.token_urlsafe(12)  # pragma: allowlist secret
@@ -197,6 +204,81 @@ class TestPrintEndpoint:
         assert height > width // 20
         assert (config.host, config.port, config.tape) == ("192.168.1.50", 9101, "50")
         assert driver.calls[1][0] == "deliver" and driver.calls[1][1].pages == 1
+
+    @pytest.mark.asyncio
+    async def test_labels_are_made_for_the_printers_resolution(self, async_client: AsyncClient, db_session, spool):
+        """The QR code is built of whole dots of the printer's 300 dpi (#4056)."""
+        await configure(db_session)
+        with (
+            patched(FakeDriver()),
+            patch("backend.app.api.routes.labels.render_labels", wraps=render_labels) as render,
+            patch("backend.app.api.routes.labels.iter_pdf_images", wraps=iter_pdf_images) as rasterise,
+        ):
+            job = await print_and_wait(async_client, {"spool_ids": [spool.id], **ROLL})
+        assert job["state"] == "done", job
+        assert render.call_args.kwargs["dpi"] == rasterise.call_args.args[1] == 300
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("settings", "body", "dpi"),
+        [
+            ({}, {**ROLL, "print": True}, 300),  # what the Print button prints, whatever a PNG is set to
+            ({}, {**ROLL, "dpi": 203, "print": True}, 300),
+            # Not a print preview (a user who may only download): the download's.
+            ({}, ROLL, LABEL_DPI),
+            ({}, {**ROLL, "dpi": 600}, 600),
+            ({"label_printer_tape": "29"}, {**ROLL, "print": True}, LABEL_DPI),  # another tape: only a download
+            ({"label_printer_tape": "29"}, {**ROLL, "dpi": 600, "print": True}, 600),
+            ({"label_printer_tape": "bogus"}, {**ROLL, "print": True}, LABEL_DPI),  # settings that can't print
+            ({}, {"template": "box_40x30"}, LABEL_DPI),
+            ({}, {"template": "box_40x30", "dpi": 300}, 300),
+            (None, {**ROLL, "print": True}, LABEL_DPI),  # no label printer
+        ],
+    )
+    async def test_preview_is_made_for_the_resolution_it_is_printed_at(
+        self, async_client: AsyncClient, db_session, spool, settings, body, dpi
+    ):
+        """The size of the QR code, and with it the text, depends on it (#4056)."""
+        if settings is not None:
+            await configure(db_session, **settings)
+        with patch("backend.app.api.routes.labels.render_label_preview_pdf", wraps=render_label_preview_pdf) as render:
+            resp = await async_client.post(
+                "/api/v1/inventory/labels/preview", json={"spool_id": spool.id, "monochrome": True, **body}
+            )
+        assert resp.status_code == 200, resp.text
+        assert render.call_args.kwargs["dpi"] == dpi
+
+    @pytest.mark.asyncio
+    async def test_preview_of_a_direct_print_is_what_the_printer_gets(
+        self, async_client: AsyncClient, db_session, spool
+    ):
+        """On 29 mm tape at 30 mm the preview showed brand text that the print cut (#4056)."""
+        await configure(db_session, label_printer_tape="29")
+        roll = {"template": "roll", "roll": {"tape": "29", "length_mm": 30}}
+        pdfs: list[bytes] = []
+
+        def keep(render):
+            def wrapper(*args, **kwargs):
+                pdfs.append(render(*args, **kwargs))
+                return pdfs[-1]
+
+            return wrapper
+
+        with (
+            patched(FakeDriver()),
+            patch("backend.app.api.routes.labels.render_labels", keep(render_labels)),
+            patch("backend.app.api.routes.labels.render_label_preview_pdf", keep(render_label_preview_pdf)),
+        ):
+            job = await print_and_wait(async_client, {"spool_ids": [spool.id], **roll})
+            assert job["state"] == "done", job
+            resp = await async_client.post(
+                "/api/v1/inventory/labels/preview",
+                json={"spool_id": spool.id, "monochrome": True, "print": True, **roll},
+            )
+        assert resp.status_code == 200, resp.text
+        printed, previewed = (next(iter_pdf_images(pdf, 300, grayscale=True)) for pdf in pdfs)
+        assert printed.size == previewed.size == Image.open(io.BytesIO(resp.content)).size
+        assert ImageChops.difference(printed, previewed).getbbox() is None
 
     @pytest.mark.asyncio
     async def test_pages_are_taken_lazily_one_at_a_time(self, async_client: AsyncClient, db_session):
@@ -869,3 +951,72 @@ class TestSettingsValidation:
         await async_client.put("/api/v1/settings/", json={"label_printer_type": "brother_ql"})
         flags = (await async_client.get("/api/v1/settings/ui-flags")).json()
         assert flags["label_printer_configured"] is False
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ipp_settings_and_exact_pdf(async_client: AsyncClient, spool):
+    import pypdfium2 as pdfium
+
+    uri = "ipp://printer.local:8631/printers/labels"
+    settings = {"label_printer_type": "ipp", "label_printer_ipp_uri": uri, "label_printer_ipp_size": "50x30"}
+    resp = await async_client.put("/api/v1/settings/", json=settings)
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["label_printer_configured"]
+    flags = await async_client.get("/api/v1/settings/ui-flags")
+    assert flags.json()["label_printer_ipp_size"] == "50x30"
+    assert uri not in flags.text
+    with patch("backend.app.api.routes.settings.discover", return_value={"50x30": b"some-keyword"}):
+        resp = await async_client.post("/api/v1/settings/label-printer/ipp-media", json={"ipp_uri": uri})
+        assert resp.json() == {"sizes": ["50x30"]}
+    body = {"spool_ids": [spool.id], "template": "ipp", "ipp_size": "50x30"}
+    for size, code in (("40x30", 400), ("999x999", 422), (None, 422)):
+        assert (await async_client.post(PRINT, json=body | {"ipp_size": size})).status_code == code
+    assert (await async_client.post(PRINT, json={"spool_ids": [spool.id], **ROLL})).status_code == 400
+    with patch("backend.app.services.label_printers.ipp.IppDriver.deliver", return_value=None) as send:
+        result = await print_and_wait(async_client, body)
+        assert result["state"] == "done"
+        send.assert_called_once()
+        job, config = send.call_args.args[:2]
+        assert config.ipp_uri == uri and config.port == 8631
+        assert job.pages == 1 and job.data.startswith(b"%PDF")
+        with pdfium.PdfDocument(job.data) as pdf:
+            assert pdf[0].get_size() == pytest.approx((50 * 72 / 25.4, 30 * 72 / 25.4), abs=0.001)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ipp_discovery_requires_settings_update(async_client: AsyncClient):
+    admin = await _admin(async_client, "ippadmin")
+    user = await _user(async_client, admin, "ipptest", ["inventory:update"])
+    with patch("backend.app.api.routes.settings.discover") as discover:
+        resp = await async_client.post(
+            "/api/v1/settings/label-printer/ipp-media",
+            headers={"Authorization": f"Bearer {user}"},
+            json={"ipp_uri": "ipp://printer.local/q"},
+        )
+        assert resp.status_code == 403
+        discover.assert_not_called()
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_ipp_spoolman_print(async_client: AsyncClient, db_session):
+    from backend.app.services.label_renderer import LabelData
+
+    await configure(
+        db_session,
+        label_printer_type="ipp",
+        label_printer_ipp_uri="ipp://printer.local/q",
+        label_printer_ipp_size="50x30",
+    )
+    data = [LabelData(spool_id=7, name="S", material="PLA", deeplink_url="http://x/7")]
+    body = {"template": "ipp", "ipp_size": "50x30", "spool_ids": [7]}
+    with (
+        patch("backend.app.services.label_printers.ipp.IppDriver.deliver", return_value=None) as send,
+        patch("backend.app.api.routes.labels._spoolman_label_data", return_value=data),
+    ):
+        result = await print_and_wait(async_client, body, "/api/v1/spoolman/labels/print")
+        assert result["state"] == "done"
+        send.assert_called_once()
+        assert send.call_args.args[0].data.startswith(b"%PDF")

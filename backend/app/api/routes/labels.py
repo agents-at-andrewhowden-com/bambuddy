@@ -47,10 +47,13 @@ from backend.app.schemas.label_template import RollSpec, SheetLayoutSpec
 from backend.app.services.label_print_jobs import QUEUE_FULL_MESSAGE, PrintJob, PrintQueueFull, label_print_service
 from backend.app.services.label_printers.base import LabelPrinterConfig, PreparedJob, describe_error, get_driver
 from backend.app.services.label_printers.brother_ql_media import tape_spec
+from backend.app.services.label_printers.ipp import IppDriver, parse_size
 from backend.app.services.label_renderer import (
     ALL_LABEL_FIELDS,
     DEFAULT_LABEL_FIELDS,
+    LABEL_DPI,
     DrawLabel,
+    IppLayout,
     LabelData,
     LabelField,
     RollLayout,
@@ -109,7 +112,8 @@ SpoolId = Annotated[int, Field(gt=0)]
 class LabelLayoutOptions(BaseModel):
     """Which label stock to print on: shared by spool and project labels (#3655)."""
 
-    template: TemplateName | Literal["custom", "roll"]
+    template: TemplateName | Literal["custom", "roll", "ipp"]
+    ipp_size: str | None = Field(default=None, description="IPP media width x height in mm, e.g. 50x30")
     # The sheet, when ``template`` is "custom" (#3296). A saved template is
     # sent this way too: the dialog holds its layout, so printing never reads
     # the saved-template table.
@@ -128,16 +132,21 @@ class LabelLayoutOptions(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def roll_only_for_roll(self) -> LabelLayoutOptions:
+    def validate_label_stock(self) -> LabelLayoutOptions:
+        if (self.template == "ipp") != (self.ipp_size is not None):
+            raise ValueError('ipp_size is required only for template "ipp"')
+        if self.ipp_size is not None:
+            parse_size(self.ipp_size)
         if (self.template == "roll") != (self.roll is not None):
             raise ValueError('roll is required for template "roll" and not allowed otherwise')
         return self
 
     def stock_is_complete(self) -> bool:
-        """Whether ``template`` came with exactly the layout or roll it needs.
-        The two validators above report a request where it did not."""
-        return (self.template == "custom") == (self.layout is not None) and (self.template == "roll") == (
-            self.roll is not None
+        """Whether the sheet, roll or IPP fields match the chosen template."""
+        return (
+            (self.template == "ipp") == (self.ipp_size is not None)
+            and (self.template == "custom") == (self.layout is not None)
+            and (self.template == "roll") == (self.roll is not None)
         )
 
     def resolved_template(self) -> Template:
@@ -145,7 +154,9 @@ class LabelLayoutOptions(BaseModel):
             return self.layout.to_layout()
         if self.roll is not None:
             return self.roll.to_layout()
-        if self.template == "custom" or self.template == "roll":
+        if self.ipp_size is not None:
+            return IppLayout(parse_size(self.ipp_size))
+        if self.template == "custom" or self.template == "roll" or self.template == "ipp":
             # The validators refuse this, so a validated request never gets here.
             raise ValueError(f'template "{self.template}" needs its layout')
         return self.template
@@ -194,7 +205,7 @@ class LabelRequest(LabelOptions):
     @model_validator(mode="after")
     def validate_starting_position(self) -> LabelRequest:
         if not self.stock_is_complete():
-            return self  # layout_only_for_custom / roll_only_for_roll report this one
+            return self  # Reported by the stock validators
         problem = sheet_request_problem(
             self.resolved_template(), len(self.spool_ids), self.starting_position, self.format, self.dpi, self.template
         )
@@ -211,6 +222,12 @@ class LabelPrintRequest(LabelOptions):
 
 class LabelPreviewRequest(LabelOptions):
     spool_id: SpoolId
+    # The resolution of the PNG export this previews; omitted for a PDF. Not that
+    # of the preview image, and not used where a direct print is previewed.
+    dpi: Literal[203, 300, 600] | None = None
+    # The dialog previews a direct print: it offers one for this roll, which it
+    # does only to a user allowed to print. Otherwise the preview is of a download.
+    print: bool = False
 
 
 def _split_extra_colors(raw: str | None) -> list[str] | None:
@@ -320,6 +337,28 @@ async def render_pdf_in_worker(render: Callable[_P, bytes], *args: _P.args, **kw
     return await asyncio.get_running_loop().run_in_executor(_PDF_WORKER, partial(render, *args, **kwargs))
 
 
+def download_dpi(format: str, dpi: int) -> int:
+    """The resolution a download's labels are made for: a PNG's own, and for a
+    PDF, whose printer isn't known, that of common label printers (#4056)."""
+    return dpi if format == "png" else LABEL_DPI
+
+
+async def preview_dpi(template: Template, dpi: int | None, db: AsyncSession, *, for_print: bool = False) -> int:
+    """The resolution a preview's label is made for, so that it shows what will be
+    printed (#4056): the label printer's for a direct print of a roll of the tape
+    it is set up for, else ``dpi``, that of a PNG export, or a PDF's."""
+    if for_print and isinstance(template, IppLayout):
+        return LABEL_DPI
+    if for_print and isinstance(template, RollLayout):
+        try:
+            config = await load_label_printer_config(db)
+        except HTTPException:
+            config = None  # settings that can't be printed with; the print says so
+        if config is not None and config.type == "brother_ql" and config.tape == template.tape:
+            return PRINT_DPI
+    return dpi or LABEL_DPI
+
+
 async def _render_response(body: LabelRequest, data_list: list[LabelData], filename_stem: str) -> Response:
     template = body.resolved_template()
     pdf = await render_pdf_in_worker(
@@ -329,6 +368,7 @@ async def _render_response(body: LabelRequest, data_list: list[LabelData], filen
         monochrome=body.monochrome,
         starting_position=body.starting_position,
         fields=body.field_set(),
+        dpi=download_dpi(body.format, body.dpi),
     )
     return await label_file_response(
         pdf, template, filename_stem, body.format, body.dpi, [f"label-{d.spool_id}.png" for d in data_list]
@@ -376,9 +416,15 @@ async def label_file_response(
     )
 
 
-async def _render_preview(body: LabelPreviewRequest, data: LabelData) -> Response:
+async def _render_preview(body: LabelPreviewRequest, data: LabelData, db: AsyncSession) -> Response:
+    template = body.resolved_template()
     pdf = await render_pdf_in_worker(
-        render_label_preview_pdf, body.resolved_template(), data, monochrome=body.monochrome, fields=body.field_set()
+        render_label_preview_pdf,
+        template,
+        data,
+        monochrome=body.monochrome,
+        fields=body.field_set(),
+        dpi=await preview_dpi(template, body.dpi, db, for_print=body.print),
     )
     return await label_preview_response(pdf)
 
@@ -453,12 +499,13 @@ def enqueue_print(
     Rendering, rasterising and delivering all happen in the background.
     ``draw`` and ``subject`` are passed on to ``render_labels``: spool labels
     by default, project labels with the project renderer's (#3655)."""
-    assert isinstance(roll, RollLayout)  # printer_for refused everything else
+    assert isinstance(roll, (RollLayout, IppLayout))  # printer_for refused everything else
     driver = get_driver(config.type)
 
     def rasterise(pdf: bytes) -> PreparedJob:
         # One page at a time: the driver takes the images lazily and drops each
         # one once it is rasterised, so memory stays at about a single label.
+        assert isinstance(roll, RollLayout) and not isinstance(driver, IppDriver)
         return driver.prepare(print_pages(pdf, roll), config)
 
     async def work(job: PrintJob) -> None:
@@ -466,9 +513,20 @@ def enqueue_print(
         # built in the one PDF worker, like every label PDF (shared fonts).
         # Monochrome always: the printer has no grey, so the swatch would print as a block.
         pdf = await render_pdf_in_worker(
-            render_labels, roll, data_list, monochrome=True, fields=fields, draw=draw, subject=subject
+            render_labels,
+            roll,
+            data_list,
+            monochrome=True,
+            fields=fields,
+            draw=draw,
+            subject=subject,
+            dpi=LABEL_DPI if isinstance(roll, IppLayout) else PRINT_DPI,
         )
-        prepared = await asyncio.to_thread(rasterise, pdf)
+        prepared = (
+            PreparedJob(pdf, len(data_list), 0)
+            if isinstance(roll, IppLayout)
+            else await asyncio.to_thread(rasterise, pdf)
+        )
 
         def confirmed(count: int) -> None:
             job.printed = min(count, job.total)  # the printer's own count, from the worker thread
@@ -493,6 +551,12 @@ async def printer_for(template: Template, label_count: int, db: AsyncSession) ->
     config = await load_label_printer_config(db)
     if config is None:
         raise HTTPException(400, "No label printer is set up")
+    if config.type == "ipp":
+        if not isinstance(template, IppLayout) or template.label_size_mm != parse_size(config.ipp_size):
+            raise HTTPException(400, "Choose the configured IPP label size")
+        if label_count * template.label_size_mm[1] > MAX_PRINT_TAPE_MM:
+            raise HTTPException(422, "IPP print exceeds the maximum tape length. Print fewer labels.")
+        return config
     if not isinstance(template, RollLayout):
         if get_sheet_capacity(template) is not None:
             raise HTTPException(400, "Sheet templates can't be printed on a label printer")
@@ -543,7 +607,7 @@ async def preview_local_inventory_label(
 ) -> Response:
     """One label for a local spool, as a PNG, for the picker's preview."""
     data_list = await _local_label_data([body.spool_id], request, db)
-    return await _render_preview(body, data_list[0])
+    return await _render_preview(body, data_list[0], db)
 
 
 @router.post("/spoolman/labels")
@@ -567,7 +631,7 @@ async def preview_spoolman_label(
 ) -> Response:
     """One label for a Spoolman spool, as a PNG, for the picker's preview."""
     data_list = await _spoolman_label_data([body.spool_id], request, db)
-    return await _render_preview(body, data_list[0])
+    return await _render_preview(body, data_list[0], db)
 
 
 @router.post("/inventory/labels/print", status_code=202)
