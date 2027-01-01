@@ -9,8 +9,7 @@ if TYPE_CHECKING:
     import threading
     from collections.abc import Callable
 
-    from .brother_ql import BrotherQLDriver
-    from .ipp import IppDriver
+    from . import brother_ql, ipp
 
 DEFAULT_PORT = 9100
 
@@ -180,7 +179,7 @@ def parse_printer_address(value: str) -> tuple[str, int]:
     return host, port or DEFAULT_PORT
 
 
-def get_driver(printer_type: str) -> BrotherQLDriver | IppDriver:
+def get_driver(printer_type: str) -> brother_ql.BrotherQLDriver | ipp.IppDriver:
     """The driver for a validated printer type (settings only accept ``PRINTER_TYPES``)."""
     from backend.app.services.label_printers.brother_ql import BrotherQLDriver
     from backend.app.services.label_printers.ipp import IppDriver
